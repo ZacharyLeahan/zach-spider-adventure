@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="theme-color" content="#87ceeb" />
+<title>Zach's Spider Adventure</title>
+<style>
+  :root { --brown:#8b4513; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #202830;
+    overflow: hidden;
+    font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    display: block;
+    background: #fff;
+    image-rendering: pixelated;
+    box-shadow: 0 0 30px rgba(0,0,0,0.5);
+    touch-action: none;
+  }
+
+  /* On-screen touch controls */
+  #touch-controls {
+    position: fixed; inset: 0;
+    pointer-events: none;
+    z-index: 10;
+    display: none;               /* shown only on touch devices */
+  }
+  #touch-controls.show { display: block; }
+  .pad {
+    position: absolute; bottom: max(18px, env(safe-area-inset-bottom));
+    pointer-events: auto;
+    display: flex; gap: 14px;
+  }
+  .pad.left  { left: max(16px, env(safe-area-inset-left)); }
+  .pad.right { right: max(16px, env(safe-area-inset-right)); }
+  .btn {
+    width: 74px; height: 74px; border-radius: 50%;
+    background: rgba(255,255,255,0.28);
+    border: 2px solid rgba(255,255,255,0.55);
+    color: #fff; font-size: 30px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(2px);
+    touch-action: none;
+    transition: background .05s;
+  }
+  .btn:active, .btn.active { background: rgba(80,160,255,0.75); }
+  .btn.jump { width: 92px; height: 92px; font-size: 20px; }
+
+  /* Start / tap overlay */
+  #overlay {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: rgba(20,26,34,0.92); color: #fff; text-align: center;
+    padding: 24px;
+  }
+  #overlay h1 { font-size: clamp(28px, 7vw, 52px); margin: 0 0 8px; color: #7ec8ff; }
+  #overlay p { margin: 6px 0; font-size: clamp(14px, 3.6vw, 18px); opacity: .9; max-width: 520px; }
+  #overlay .start {
+    margin-top: 22px; padding: 16px 40px; font-size: 22px; font-weight: 700;
+    background: #2f7fff; color: #fff; border: none; border-radius: 12px;
+    cursor: pointer; box-shadow: 0 6px 0 #1f5fd0;
+  }
+  #overlay .start:active { transform: translateY(3px); box-shadow: 0 3px 0 #1f5fd0; }
+  #overlay small { display:block; margin-top:18px; opacity:.6; font-size:13px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="game" width="800" height="600"></canvas>
+</div>
+
+<div id="touch-controls">
+  <div class="pad left">
+    <div class="btn" id="btn-left">◀</div>
+    <div class="btn" id="btn-right">▶</div>
+  </div>
+  <div class="pad right">
+    <div class="btn jump" id="btn-jump">JUMP</div>
+  </div>
+</div>
+
+<div id="overlay">
+  <h1>Zach's Spider Adventure</h1>
+  <p>Jump on spiders to defeat them. Clear all 10 spiders to advance through 10 levels. Chain airborne kills for combo bonuses!</p>
+  <p><strong>Desktop:</strong> Arrow keys / WASD to move · Space / Up / W to jump<br>
+     <strong>Mobile:</strong> Use the on-screen buttons</p>
+  <button class="start" id="start-btn">▶ Start Game</button>
+  <small>Tip: add to your home screen for fullscreen play</small>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---- Constants (faithful to the original Pygame version) ----
+  const SCREEN_WIDTH = 800, SCREEN_HEIGHT = 600;
+  const FPS = 60, DT = 1 / FPS;
+  const GRAVITY = 0.8, JUMP_SPEED = -18;
+  const GROUND_TOP = SCREEN_HEIGHT - 60;          // y=540
+  const BASE_POINTS = 100;
+  const CONSEC_BONUS_PER = 0.10;
+  const MULTIKILL_MULTS = { 1: 1.0, 2: 1.5, 3: 2.0, 4: 3.0 };
+
+  const COL = {
+    WHITE: "#ffffff", BLACK: "#000000",
+    BLUE: "rgb(0,100,255)", RED: "rgb(255,0,0)",
+    GREEN: "rgb(0,255,0)", BROWN: "rgb(139,69,19)",
+    SKY: "#ffffff"
+  };
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+
+  // ---------------------------------------------------------------
+  // Audio
+  // ---------------------------------------------------------------
+  const AudioSys = {
+    ac: null,
+    files: {},            // name -> HTMLAudioElement
+    ready: false,
+    init() {
+      if (this.ac) return;
+      try { this.ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+      const names = [
+        "doublekill", "triplekills", "monsterkill", "ouch", "gameover", "youwin",
+        "level1","level2","level3","level4","level5","level6","level7","level8","level9","level10"
+      ];
+      for (const n of names) {
+        const a = new Audio("sound/" + n + ".mp3");
+        a.preload = "auto";
+        this.files[n] = a;
+      }
+      this.ready = true;
+    },
+    unlock() {
+      if (this.ac && this.ac.state === "suspended") this.ac.resume();
+    },
+    playFile(name) {
+      const a = this.files[name];
+      if (!a) return;
+      try { a.currentTime = 0; a.play().catch(() => {}); } catch (e) {}
+    },
+    // Faithful port of generate_kill_sound(): 0.1s tone at 440*pitch with anti-click envelope
+    beep(pitch = 1.0) {
+      const ac = this.ac;
+      if (!ac) return;
+      const dur = 0.1;
+      const sr = ac.sampleRate;
+      const frames = Math.floor(dur * sr);
+      const buf = ac.createBuffer(1, frames, sr);
+      const data = buf.getChannelData(0);
+      const freq = 440 * pitch;
+      for (let i = 0; i < frames; i++) {
+        const wave = Math.sin(2 * Math.PI * freq * i / sr);
+        const env = Math.min(i / (frames * 0.1), 1.0, (frames - i) / (frames * 0.1));
+        data[i] = wave * env * 0.3;
+      }
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      src.connect(ac.destination);
+      src.start();
+    }
+  };
+
+  // ---------------------------------------------------------------
+  // Input
+  // ---------------------------------------------------------------
+  const keys = { left: false, right: false, jump: false };
+  const KEYMAP_LEFT  = ["ArrowLeft", "a", "A"];
+  const KEYMAP_RIGHT = ["ArrowRight", "d", "D"];
+  const KEYMAP_JUMP  = [" ", "ArrowUp", "w", "W", "Spacebar"];
+
+  window.addEventListener("keydown", (e) => {
+    if (KEYMAP_LEFT.includes(e.key))  { keys.left = true;  e.preventDefault(); }
+    if (KEYMAP_RIGHT.includes(e.key)) { keys.right = true; e.preventDefault(); }
+    if (KEYMAP_JUMP.includes(e.key))  { keys.jump = true;  e.preventDefault(); }
+    if (e.key === "r" || e.key === "R") { if (game && game.gameOver) game.resetGame(); }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (KEYMAP_LEFT.includes(e.key))  keys.left = false;
+    if (KEYMAP_RIGHT.includes(e.key)) keys.right = false;
+    if (KEYMAP_JUMP.includes(e.key))  keys.jump = false;
+  });
+
+  // Touch buttons
+  function bindButton(id, prop) {
+    const el = document.getElementById(id);
+    const on  = (e) => { keys[prop] = true;  el.classList.add("active");  e.preventDefault(); };
+    const off = (e) => { keys[prop] = false; el.classList.remove("active"); e.preventDefault(); };
+    el.addEventListener("touchstart", on,  { passive: false });
+    el.addEventListener("touchend",   off, { passive: false });
+    el.addEventListener("touchcancel",off, { passive: false });
+    // Also support mouse for testing on desktop
+    el.addEventListener("mousedown", on);
+    window.addEventListener("mouseup", off);
+  }
+  bindButton("btn-left", "left");
+  bindButton("btn-right", "right");
+  bindButton("btn-jump", "jump");
+
+  // Tap anywhere to restart when game over (mobile-friendly)
+  canvas.addEventListener("pointerdown", () => {
+    if (game && game.gameOver) game.resetGame();
+  });
+
+  const isTouch = ("ontouchstart" in window) || navigator.maxTouchPoints > 0;
+  if (isTouch) document.getElementById("touch-controls").classList.add("show");
+
+  // ---------------------------------------------------------------
+  // Entities
+  // ---------------------------------------------------------------
+  class Zach {
+    constructor() {
+      this.blocks = 2;
+      this.blockHeight = 20;
+      this.maxBlocks = 3;
+      this.w = 30;
+      this.h = this.blocks * this.blockHeight;
+      this.x = 100;
+      this.bottom = GROUND_TOP;
+      this.velY = 0;
+      this.onGround = false;
+      this.speed = 5;
+      this.consecutiveKills = 0;
+      this.invincibleTimer = 0;
+      this.invincibleDuration = 3 * FPS;
+      this.groundLockTimer = 0;
+      this.justLostLife = false;
+    }
+    get y() { return this.bottom - this.h; }
+    get centerY() { return this.bottom - this.h / 2; }
+    updateHeight() {
+      this.h = this.blocks * this.blockHeight;   // bottom stays fixed (grows/shrinks upward)
+    }
+    addLife() {
+      if (this.blocks < this.maxBlocks) { this.blocks++; this.updateHeight(); }
+    }
+    loseLife() {
+      if (this.blocks > 1) {
+        this.blocks--; this.updateHeight();
+        this.resetToGround();
+        return true;   // still alive
+      }
+      return false;    // dead
+    }
+    resetToGround() {
+      this.setGround();
+      this.justLostLife = true;
+      this.groundLockTimer = 15;
+    }
+    setGround() {
+      this.bottom = GROUND_TOP;
+      this.velY = 0;
+      this.onGround = true;
+    }
+    isInvincible() { return this.invincibleTimer > 0; }
+    startInvincibility() { this.invincibleTimer = this.invincibleDuration; }
+
+    update() {
+      if (this.invincibleTimer > 0) this.invincibleTimer--;
+
+      if (this.groundLockTimer > 0) {
+        this.groundLockTimer--;
+        this.setGround();
+        if (keys.left)  this.x -= this.speed;
+        if (keys.right) this.x += this.speed;
+        this.clampX();
+        return;
+      }
+      if (this.justLostLife) {
+        this.justLostLife = false;
+        this.setGround();
+        return;
+      }
+
+      if (keys.left)  this.x -= this.speed;
+      if (keys.right) this.x += this.speed;
+      if (keys.jump && this.onGround) {
+        this.velY = JUMP_SPEED;
+        this.onGround = false;
+      }
+
+      this.velY += GRAVITY;
+      this.bottom += this.velY;
+
+      if (this.bottom >= GROUND_TOP) {
+        this.bottom = GROUND_TOP;
+        this.velY = 0;
+        if (!this.onGround) this.consecutiveKills = 0; // reset combo on landing
+        this.onGround = true;
+      }
+      this.clampX();
+    }
+    clampX() {
+      if (this.x < 0) this.x = 0;
+      if (this.x > SCREEN_WIDTH - this.w) this.x = SCREEN_WIDTH - this.w;
+    }
+    draw() {
+      ctx.fillStyle = COL.BLUE;
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+    }
+  }
+
+  class Spider {
+    constructor(x, y, level) {
+      this.w = 25; this.h = 20;
+      this.x = x; this.y = y;
+      const baseSpeed = 1 + Math.floor(Math.random() * 3);   // randint(1,3)
+      this.speed = baseSpeed + (level - 1) * 0.5;
+      this.direction = Math.random() < 0.5 ? -1 : 1;
+      this.dead = false;
+    }
+    get centerX() { return this.x + this.w / 2; }
+    get centerY() { return this.y + this.h / 2; }
+    update() {
+      this.x += this.speed * this.direction;
+      if (this.x <= 0) { this.x = 0; this.direction *= -1; }
+      else if (this.x + this.w >= SCREEN_WIDTH) { this.x = SCREEN_WIDTH - this.w; this.direction *= -1; }
+    }
+    draw() {
+      ctx.fillStyle = COL.RED;
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+    }
+    collides(z) {
+      return this.x < z.x + z.w && this.x + this.w > z.x &&
+             this.y < z.y + z.h && this.y + this.h > z.y;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // High score (localStorage)
+  // ---------------------------------------------------------------
+  function loadHighScore() {
+    const v = parseInt(localStorage.getItem("zach_spider_highscore") || "0", 10);
+    return isNaN(v) ? 0 : v;
+  }
+  function saveHighScore(s) {
+    try { localStorage.setItem("zach_spider_highscore", String(s)); } catch (e) {}
+  }
+
+  // ---------------------------------------------------------------
+  // Game
+  // ---------------------------------------------------------------
+  class Game {
+    constructor() {
+      this.level = 1;
+      this.score = 0;
+      this.bestCombo = 0;
+      this.highScore = loadHighScore();
+      this.floatingTexts = [];
+      this.totalSpidersDefeated = 0;
+      this.levelTransition = false;
+      this.levelTransitionStart = 0;
+      this.levelTransitionDuration = 1.5;
+      this.levelSoundPlayed = false;
+      this.gameWon = false;
+      this.resetGame();
+    }
+
+    resetGame() {
+      this.level = 1;
+      this.score = 0;
+      this.bestCombo = 0;
+      this.floatingTexts = [];
+      this.totalSpidersDefeated = 0;
+      this.levelTransition = false;
+      this.levelSoundPlayed = false;
+      this.gameWon = false;
+      this.setupLevel();
+      AudioSys.playFile("level" + this.level);
+    }
+
+    setupLevel() {
+      this.zach = new Zach();
+      this.zach.startInvincibility();
+      this.spiders = [];
+      for (let i = 0; i < 10; i++) {
+        let x, attempts = 0;
+        while (attempts < 20) {
+          x = 50 + Math.floor(Math.random() * (SCREEN_WIDTH - 50 - 50 + 1));
+          let tooClose = false;
+          for (const s of this.spiders) {
+            if (Math.abs(x - s.x) < 50) { tooClose = true; break; }
+          }
+          if (!tooClose) break;
+          attempts++;
+        }
+        this.spiders.push(new Spider(x, SCREEN_HEIGHT - 80, this.level));
+      }
+      this.spidersDefeated = 0;
+      this.gameOver = false;
+      this.zachAlive = true;
+    }
+
+    nextLevel() {
+      this.level++;
+      this.levelTransition = true;
+      this.levelTransitionStart = performance.now() / 1000;
+      this.levelSoundPlayed = false;
+    }
+
+    checkLevelTransition() {
+      if (!this.levelTransition) return;
+      if (!this.levelSoundPlayed) {
+        AudioSys.playFile("level" + this.level);
+        this.levelSoundPlayed = true;
+      }
+      const elapsed = performance.now() / 1000 - this.levelTransitionStart;
+      if (elapsed >= this.levelTransitionDuration) {
+        this.levelTransition = false;
+        this.setupLevel();
+      }
+    }
+
+    handleCollisions() {
+      const z = this.zach;
+      if (!this.zachAlive) return;
+      if (z.groundLockTimer > 0) return;
+
+      const collisions = this.spiders.filter(s => s.collides(z));
+      if (collisions.length === 0) return;
+
+      const spidersToKill = [];
+      let zachTakesDamage = false;
+      for (const spider of collisions) {
+        const zachFalling = z.velY > 0;
+        if (z.bottom < spider.centerY + 10 && zachFalling) {
+          spidersToKill.push(spider);
+        } else {
+          zachTakesDamage = true;
+          break;
+        }
+      }
+
+      if (zachTakesDamage) {
+        if (!z.isInvincible()) {
+          AudioSys.playFile("ouch");
+          if (!z.loseLife()) {
+            AudioSys.playFile("gameover");
+            if (this.score > this.highScore) { this.highScore = this.score; saveHighScore(this.highScore); }
+            this.zachAlive = false;
+            this.gameOver = true;
+          } else {
+            z.startInvincibility();
+          }
+        }
+      } else if (spidersToKill.length > 0) {
+        const n = spidersToKill.length;
+        let sumX = 0, sumY = 0;
+        for (const s of spidersToKill) { sumX += s.centerX; sumY += s.centerY; }
+        const avgX = Math.floor(sumX / n), avgY = Math.floor(sumY / n);
+
+        for (const s of spidersToKill) { s.dead = true; this.spidersDefeated++; this.totalSpidersDefeated++; }
+        this.spiders = this.spiders.filter(s => !s.dead);
+
+        const consecMult = 1.0 + CONSEC_BONUS_PER * Math.max(0, z.consecutiveKills);
+        z.consecutiveKills += n;
+        const multikey = Math.min(n, 4);
+        const multikillMult = MULTIKILL_MULTS[multikey] || MULTIKILL_MULTS[4];
+
+        const basePoints = BASE_POINTS * n;
+        const totalPoints = Math.floor(basePoints * consecMult * multikillMult);
+        const bonusPoints = totalPoints - basePoints;
+
+        this.score += totalPoints;
+        this.bestCombo = Math.max(this.bestCombo, z.consecutiveKills);
+        if (this.score > this.highScore) { this.highScore = this.score; saveHighScore(this.highScore); }
+
+        if (bonusPoints > 0) {
+          this.floatingTexts.push({ text: "+" + bonusPoints, x: avgX, y: avgY, vy: -1.0, ttl: 30 });
+        }
+
+        if (n === 2)      AudioSys.playFile("doublekill");
+        else if (n === 3) AudioSys.playFile("triplekills");
+        else if (n >= 4)  AudioSys.playFile("monsterkill");
+        else              AudioSys.beep(1.0 + (z.consecutiveKills - 1) * 0.2);
+
+        if (totalPoints >= BASE_POINTS * 3) AudioSys.beep(1.5);
+
+        z.velY = Math.trunc(JUMP_SPEED / 2) * n;
+
+        if (this.spidersDefeated >= 10) {
+          if (this.level >= 10) {
+            this.gameWon = true;
+            this.gameOver = true;
+            AudioSys.playFile("youwin");
+            if (this.score > this.highScore) { this.highScore = this.score; saveHighScore(this.highScore); }
+          } else {
+            z.addLife();
+            this.nextLevel();
+          }
+        }
+      }
+    }
+
+    updateScoring() {
+      for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
+        const t = this.floatingTexts[i];
+        t.y += t.vy; t.ttl--;
+        if (t.ttl <= 0) this.floatingTexts.splice(i, 1);
+      }
+    }
+
+    update() {
+      if (this.gameOver) return;
+      this.checkLevelTransition();
+      if (!this.levelTransition) {
+        for (const s of this.spiders) s.update();
+        this.zach.update();
+        this.updateScoring();
+        this.handleCollisions();
+      }
+    }
+
+    draw() {
+      // Background + ground
+      ctx.fillStyle = COL.WHITE;
+      ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+      ctx.fillStyle = COL.BROWN;
+      ctx.fillRect(0, GROUND_TOP, SCREEN_WIDTH, 60);
+
+      for (const s of this.spiders) s.draw();
+
+      if (this.zachAlive) {
+        if (this.zach.isInvincible()) {
+          if (Math.floor(performance.now() / 83) % 2 === 0) this.zach.draw();
+        } else {
+          this.zach.draw();
+        }
+      }
+
+      // HUD
+      ctx.textBaseline = "top";
+      ctx.font = "30px Arial";
+      ctx.fillStyle = COL.BLACK;
+      ctx.textAlign = "left";
+      ctx.fillText("Spiders defeated: " + this.totalSpidersDefeated, 10, 10);
+      ctx.fillText("Level: " + this.level, 10, 50);
+
+      ctx.textAlign = "right";
+      ctx.fillText("Score: " + this.score, SCREEN_WIDTH - 10, 10);
+      ctx.fillText("High Score: " + this.highScore, SCREEN_WIDTH - 10, 50);
+      ctx.fillText("Best Combo: " + this.bestCombo, SCREEN_WIDTH - 10, 90);
+      if (this.zach && this.zach.consecutiveKills > 0) {
+        const cm = 1.0 + CONSEC_BONUS_PER * Math.max(0, this.zach.consecutiveKills - 1);
+        ctx.fillStyle = COL.GREEN;
+        ctx.fillText("Combo x" + cm.toFixed(2), SCREEN_WIDTH - 10, 130);
+      }
+
+      // Floating texts
+      ctx.textAlign = "center";
+      for (const t of this.floatingTexts) {
+        const fade = t.ttl / 30.0;
+        const alpha = Math.floor(255 * fade);
+        const r = Math.min(255, 100 + alpha), g = Math.min(255, 50 + alpha);
+        ctx.fillStyle = `rgb(${r},${g},0)`;
+        ctx.fillText(t.text, t.x, Math.floor(t.y));
+      }
+
+      // Overlays
+      if (this.levelTransition) {
+        ctx.textAlign = "center";
+        ctx.fillStyle = COL.BLUE;
+        ctx.font = "70px Arial";
+        ctx.fillText("Level " + this.level, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 40);
+        const elapsed = performance.now() / 1000 - this.levelTransitionStart;
+        const remaining = Math.max(0, this.levelTransitionDuration - elapsed);
+        ctx.fillStyle = COL.BLACK;
+        ctx.font = "30px Arial";
+        ctx.fillText("Starting in " + remaining.toFixed(1) + "s", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 66);
+      } else if (this.gameOver) {
+        ctx.textAlign = "center";
+        if (this.gameWon) {
+          ctx.fillStyle = COL.GREEN; ctx.font = "70px Arial";
+          ctx.fillText("YOU WIN!", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 85);
+          ctx.fillStyle = COL.BLACK; ctx.font = "30px Arial";
+          ctx.fillText("Final Score: " + this.score + " | Total Spiders: " + this.totalSpidersDefeated,
+            SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2);
+          ctx.fillText(this.restartPrompt(), SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 40);
+        } else {
+          ctx.fillStyle = COL.RED; ctx.font = "70px Arial";
+          ctx.fillText("GAME OVER", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 85);
+          ctx.fillStyle = COL.BLACK; ctx.font = "30px Arial";
+          ctx.fillText(this.restartPrompt(), SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 40);
+        }
+      }
+    }
+
+    restartPrompt() {
+      return isTouch ? "Tap to restart" : "Press 'R' to restart";
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // Fixed-timestep loop (physics tuned for 60 FPS)
+  // ---------------------------------------------------------------
+  let game = null;
+  let last = 0, acc = 0;
+
+  function frame(now) {
+    if (!last) last = now;
+    let delta = (now - last) / 1000;
+    last = now;
+    if (delta > 0.25) delta = 0.25;   // avoid spiral of death after tab switch
+    acc += delta;
+    while (acc >= DT) {
+      game.update();
+      acc -= DT;
+    }
+    game.draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---------------------------------------------------------------
+  // Responsive scaling (keep 800x600 aspect, fit viewport)
+  // ---------------------------------------------------------------
+  function resize() {
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const scale = Math.min(vw / SCREEN_WIDTH, vh / SCREEN_HEIGHT);
+    canvas.style.width = Math.floor(SCREEN_WIDTH * scale) + "px";
+    canvas.style.height = Math.floor(SCREEN_HEIGHT * scale) + "px";
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  // ---------------------------------------------------------------
+  // Start
+  // ---------------------------------------------------------------
+  const overlay = document.getElementById("overlay");
+  document.getElementById("start-btn").addEventListener("click", () => {
+    AudioSys.init();
+    AudioSys.unlock();
+    overlay.style.display = "none";
+    game = new Game();
+    requestAnimationFrame(frame);
+  });
+
+  // Draw a static preview behind the overlay
+  ctx.fillStyle = COL.WHITE; ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+  ctx.fillStyle = COL.BROWN; ctx.fillRect(0, GROUND_TOP, SCREEN_WIDTH, 60);
+})();
+</script>
+</body>
+</html>
